@@ -1,0 +1,626 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!60!black},
+  commentstyle=\color{gray},
+  stringstyle=\color{red!50!black},
+  columns=fullflexible,
+  frame=single,
+  framerule=0.3pt,
+  breaklines=true,
+  showstringspaces=false,
+}
+
+% Algorithm boxes built on the `float' package (no algorithm/algpseudocode needed).
+\floatstyle{ruled}
+\newfloat{algorithm}{tbp}{loa}
+\floatname{algorithm}{Algorithm}
+\newenvironment{steps}{\begin{enumerate}\setlength{\itemsep}{1pt}\small}{\end{enumerate}}
+
+\newcommand{\code}[1]{\texttt{#1}}
+\emergencystretch=3em  % lets lines with long \code{} names break cleanly
+\newcommand{\BR}{\mathrm{BR}}
+\DeclareMathOperator*{\argmax}{arg\,max}
+
+\title{Full-Width Fictitious Play (XFP) on Leduc Hold'em:\\
+Reference Implementation and Vectorised Speed-up}
+\author{Ruchit Vithani}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This document describes two from-scratch implementations of full-width
+extensive-form fictitious play (XFP) for Leduc Hold'em, used to reproduce
+Figures~1 and~2 of Heinrich \& Silver (2016), \emph{Deep Reinforcement Learning
+from Self-Play in Imperfect-Information Games}. The first
+(\code{leduc\_tree.py}) is a readable reference built on an
+explicit game tree. The second (\code{xfp\_fast.py}) compiles
+the same tree into flat NumPy arrays and vectorises every tree traversal by
+depth level. It runs 1000 XFP iterations in about 0.55\,s, compared with 9.1\,s
+for the reference and roughly 20 minutes for OpenSpiel's Python
+\code{XFPSolver}, and its results are identical to the reference up to
+floating-point round-off ($<5\times10^{-16}$). With the same stepsize
+convention, both match OpenSpiel to within $1.3\times10^{-15}$.
+\end{abstract}
+
+\tableofcontents
+
+%==============================================================================
+\section{Overview}
+%==============================================================================
+
+Section~4.1 of Heinrich \& Silver (2016) studies how robust XFP is to the two
+kinds of error that Neural Fictitious Self-Play (NFSP) introduces:
+\begin{itemize}
+  \item \textbf{Inexact averaging} (Figure~1): the exact $1/T$ average of best
+        responses is replaced by an incremental update with a constant stepsize.
+  \item \textbf{Inexact best responses} (Figure~2): the best response is
+        computed with uniform-random noise.
+\end{itemize}
+Both experiments require exact computations on the full Leduc game tree: best
+responses, realization probabilities and exploitability.
+
+\paragraph{Files.}
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+File & Contents \\
+\midrule
+\code{leduc\_tree.py} & Leduc game tree; reference XFP (dictionaries, recursion) \\
+\code{xfp\_fast.py}   & Vectorised XFP on a flattened tree; Figures~1 and~2 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{Environment.} Python 3.13.18, NumPy 2.5.4, Matplotlib 3.11.2, on an
+Apple Silicon (arm64) Mac, CPU only. All timings in this document were
+measured on that machine.
+
+%==============================================================================
+\section{Leduc Hold'em as Implemented}
+%==============================================================================
+
+\subsection{Rules}
+Leduc Hold'em (Southey et al., 2005) is a two-player zero-sum poker game:
+\begin{itemize}
+  \item A deck of six cards: two Jacks, two Queens and two Kings. Suits play no
+        role, so cards are represented by rank only: $0=\mathrm{J}$,
+        $1=\mathrm{Q}$, $2=\mathrm{K}$.
+  \item Each player antes 1 chip and receives one private card.
+  \item \textbf{Round 1} of betting, then one public card is dealt, then
+        \textbf{round 2} of betting. Player~0 acts first in both rounds.
+  \item Bets and raises have a fixed size: 2 in round~1 and 4 in round~2, with
+        at most 2 raises per round.
+  \item With no bet to match, a player may check or bet. Facing a bet, a player
+        may fold, call or raise. A round ends on check--check or when a bet is
+        called. A fold ends the hand.
+  \item \textbf{Showdown:} a private card that pairs the public card wins.
+        Otherwise the higher private rank wins, and equal ranks split the pot.
+\end{itemize}
+The largest possible win is $1+2+2+4+4=13$ chips.
+
+\subsection{Tree representation}
+\code{build\_tree} constructs the full game tree recursively. Each \code{Node}
+stores its \code{history}, \code{player\_to\_act} ($-1$ for chance, $0/1$ for
+players, \code{None} for terminal nodes), \code{children} (outcome $\to$ node),
+\code{chance\_probs} (chance nodes only) and \code{utility} (terminal nodes only,
+a pair of payoffs).
+
+A history is a string \code{"c0,c1|r1|pub|r2"}: the two private ranks, the
+round-1 actions, the public rank and the round-2 actions. Actions are
+\code{f} (fold), \code{c} (check/call) and \code{b} (bet/raise). For example,
+\code{"0,2|cbc|1|b"} means player~0 holds J, player~1 holds K, round~1 went
+check--bet--call, the public card is Q, and player~0 has bet in round~2.
+
+\paragraph{Chance nodes and probabilities.} Both private cards are dealt at a
+single chance node. Because cards are identified by rank, the 30 equally likely
+ordered deals collapse to 9 outcomes, so each outcome's probability counts the
+deals that produce it:
+\[
+  P(\text{same rank, e.g. J,J}) = \tfrac{2}{6}\cdot\tfrac{1}{5} = \tfrac{1}{15},
+  \qquad
+  P(\text{different ranks, e.g. J,Q}) = \tfrac{2}{6}\cdot\tfrac{2}{5} = \tfrac{2}{15}.
+\]
+For the public card, each remaining rank has probability
+$(\text{copies left})/(\text{cards left})$. For example, K has probability $2/4$
+when both Kings are still in the deck.
+
+\subsection{Payoffs}
+\code{calculate\_payoff} replays the betting to obtain the amount each player
+has put in. A bet sets the bettor's contribution to the opponent's plus the
+raise size; a call matches it. On a fold, the folder is the player who made the
+last action of the round, i.e.\ player $(\ell-1) \bmod 2$ for a round string of
+length $\ell$, and loses their contribution. At showdown the winner gains the
+loser's contribution, and a split gives $(0,0)$.
+
+\subsection{Information sets}
+A player's information set is identified by their own card, the public card (if
+dealt) and the full betting history, excluding the opponent's card. The key is
+\begin{center}
+\code{f"\{player\}|\{own card\}|" + "|".join(history.split("|")[1:])}
+\end{center}
+For example, \code{"1|0|cbbc|0|cbb"} is player~1 holding J, after round~1
+check--bet--raise--call, with public card J, facing check--bet--raise in round~2.
+
+\subsection{Tree statistics and validation}
+\begin{center}
+\begin{tabular}{@{}lr@{}}
+\toprule
+Quantity & Value \\
+\midrule
+Chance nodes   & 46 (1 deal + 45 public-card nodes) \\
+Decision nodes & 774 \\
+Terminal nodes & 1\,116 \\
+Total nodes / edges & 1\,936 / 1\,935 \\
+Information sets & 288 (144 per player) \\
+Maximum depth & 10 \\
+\bottomrule
+\end{tabular}
+\end{center}
+The tree was checked exhaustively against OpenSpiel's \code{leduc\_poker}, which
+distinguishes suits (9\,457 histories, 936 information sets). Mapping each card
+to its rank, all 3\,780 decision nodes have the same player to act and the same
+legal actions, and all 5\,520 terminal histories have identical payoffs. Under
+uniform-random play, player~0's expected payoff is $-0.078125$ in both. That
+check also exercises the chance probabilities. Merging suits is exact because
+suits never affect the outcome. Section~\ref{sec:validation} shows the XFP
+results are identical as well.
+
+%==============================================================================
+\section{Background: Extensive-Form Fictitious Play}
+%==============================================================================
+
+\subsection{Notation}
+Let $h$ be a history, $z$ a terminal history with payoff $u_i(z)$, and $s$ an
+information set with legal actions $A(s)$. A behavioural policy $\pi^i(s,a)$
+gives player $i$'s action probabilities. The probability of reaching $h$
+factorises as
+\[
+  \pi(h) = \pi_c(h)\,\pi^0(h)\,\pi^1(h),
+\]
+where $\pi_c(h)$ is the product of chance probabilities along $h$ and $\pi^i(h)$
+the product of player $i$'s action probabilities. Because the game has
+\emph{perfect recall}, $\pi^i(h)$ is the same for every $h \in s$ when $s$
+belongs to player $i$. This is the \textbf{realization probability}
+$x_{\pi^i}(s)$: the probability that player $i$'s own choices lead to $s$.
+
+\subsection{Best response}
+A best response of player $i$ to the opponent's policy $\pi^{-i}$ maximises
+$u_i(\cdot, \pi^{-i})$. With hidden cards it must choose \emph{one} action per
+information set, weighting each history in the set by how likely chance and the
+opponent were to produce it,
+\[
+  w_{-i}(h) = \pi_c(h)\,\pi^{-i}(h).
+\]
+Values are defined bottom-up:
+\[
+  v(h) =
+  \begin{cases}
+    u_i(h) & h \text{ terminal},\\[2pt]
+    \sum_a \sigma_c(h,a)\, v(ha) & \text{chance node},\\[2pt]
+    \sum_a \pi^{-i}(s(h),a)\, v(ha) & \text{opponent node},\\[2pt]
+    v\bigl(h\,b(s(h))\bigr) & \text{player } i\text{'s node},
+  \end{cases}
+  \qquad
+  b(s) = \argmax_{a \in A(s)} \sum_{h \in s} w_{-i}(h)\, v(ha).
+\]
+The best-response value is $u_i(\BR(\pi^{-i}), \pi^{-i}) = v(\varnothing)$, the
+value at the root.
+
+\subsection{Exploitability}
+As in the paper, exploitability is the average payoff that a best-response
+profile achieves against the profile $\pi$:
+\[
+  \varepsilon(\pi) = \tfrac{1}{2}\Bigl[u_0\bigl(\BR(\pi^1), \pi^1\bigr)
+                     + u_1\bigl(\pi^0, \BR(\pi^0)\bigr)\Bigr] \;\ge\; 0,
+\]
+with equality exactly at a Nash equilibrium. It is computed exactly over the
+whole tree, not estimated by simulation.
+
+\subsection{XFP and the average-strategy update}
+In each iteration $T$, both players compute best responses $\beta_T^i$ to the
+opponent's current average $\pi_{T-1}^{-i}$ (simultaneous updates). Each player
+then mixes its best response into its own average with weight $\alpha_T$, using
+equation~(1) of the paper:
+\begin{equation}
+  \pi_T(s,a) = \frac{(1-\alpha_T)\,x_{\pi_{T-1}}(s)\,\pi_{T-1}(s,a)
+                     + \alpha_T\,x_{\beta_T}(s)\,\beta_T(s,a)}
+                    {(1-\alpha_T)\,x_{\pi_{T-1}}(s) + \alpha_T\,x_{\beta_T}(s)}.
+  \label{eq:update}
+\end{equation}
+Weighting by $x(s)$ makes the result realization-equivalent to the mixed
+strategy ``play $\pi_{T-1}$ with probability $1-\alpha_T$ or $\beta_T$ with
+probability $\alpha_T$ for the whole hand''. Averaging $\pi(s,\cdot)$ and
+$\beta(s,\cdot)$ directly at each information set would instead let a strategy
+influence information sets it never reaches. If both weights are zero, no
+strategy reaches $s$, and $\pi_{T-1}(s,\cdot)$ is kept.
+
+\paragraph{Stepsizes.}
+\begin{itemize}
+  \item $\alpha_T = 1/T$ (paper): $\pi_T$ is exactly the uniform average of
+        $\beta_1,\dots,\beta_T$. The uniform starting policy only seeds
+        $\beta_1$, and $\pi_1 = \beta_1$.
+  \item $\alpha_T = 1/(T+1)$ (OpenSpiel's \code{XFPSolver}): the uniform
+        starting policy counts as one of the averaged strategies. This differs
+        noticeably only in the first few iterations.
+  \item Constant $\alpha$ (Figure~1): an exponentially weighted average that
+        effectively remembers the last $\approx 1/\alpha$ best responses.
+        $\alpha = 1$ plays only the latest best response.
+\end{itemize}
+
+%==============================================================================
+\section{Reference Implementation (\code{leduc\_tree.py})}
+%==============================================================================
+
+\subsection{Data structures}
+\code{index\_tree} visits the tree once, records each node's depth, and attaches
+an information-set key to every decision node. It returns a map from key to the
+list of nodes in that set. A policy is a dictionary
+\code{\{key: \{action: probability\}\}} covering both players' information sets;
+\code{uniform\_policy} assigns $1/|A(s)|$ to each legal action.
+
+\subsection{Best response}
+\code{best\_response(root, infosets, player, policy)} implements the definition
+above in two passes (Algorithm~\ref{alg:br}):
+\begin{enumerate}
+  \item \textbf{Top-down:} compute $w_{-i}(h)$ for every node, multiplying
+        chance and opponent probabilities but skipping player $i$'s own actions.
+  \item \textbf{Bottom-up:} decide player $i$'s information sets in order of
+        \emph{decreasing depth}. A memoised recursive \code{value(node)} plugs
+        in decisions that have already been made.
+\end{enumerate}
+
+\paragraph{Why depth order is valid.} In this tree, a node's depth is
+$1 + |r_1|$ in round~1 and $2 + |r_1| + |r_2|$ in round~2. The
+information-set key fixes $r_1$, whether the public card is dealt, and $r_2$,
+so all nodes of an information set lie at the same depth. Every information set
+of player $i$ below a node at depth $d$ lies at depth $> d$. When the sets at
+depth $d$ are decided, every decision their values depend on is therefore
+already fixed, so each memoised value is final when it is first computed.
+
+\begin{algorithm}[t]
+\caption{Best response of player $i$ to $\pi^{-i}$ (reference version)}
+\label{alg:br}
+\begin{steps}
+  \item \textbf{Top-down:} for each node $h$, set $w(h) \gets \pi_c(h)\,\pi^{-i}(h)$.
+  \item \textbf{For} each information set $s$ of player $i$, in order of decreasing depth:
+  \begin{enumerate}
+    \item \textbf{for} each $a \in A(s)$ in the order f, c, b:
+          $q(a) \gets \sum_{h \in s} w(h)\, v(ha)$, \
+          where $v$ is memoised and uses the already decided $b(\cdot)$;
+    \item $b(s) \gets$ the first action whose $q$ exceeds the best value so far
+          by more than $\tau$.
+  \end{enumerate}
+  \item \textbf{Return} the policy $b$ and the value $v(\varnothing)$.
+\end{steps}
+\end{algorithm}
+
+\paragraph{Tie-breaking.} Ties go to the first action in the order fold,
+check/call, bet/raise. Action values within $\tau = 10^{-9}$ of each other are
+treated as tied, for the reason explained in Section~\ref{sec:ties}.
+
+\subsection{Realization probabilities and the update}
+\code{realization\_probabilities(root, policy)} walks the tree once, carrying
+the acting player's own reach probability, and records $x(s)$ at each
+information set. \code{update\_average\_policy} computes $x_{\pi_{T-1}}$ and
+$x_{\beta_T}$ \emph{before} changing anything, then applies
+equation~\eqref{eq:update} at every information set, keeping the old
+probabilities wherever both weights are zero.
+
+\subsection{Main loop}
+\code{run\_xfp(num\_iterations, paper\_stepsize=False)} repeats, for
+$T = 1,\dots,N$: best responses for both players to $\pi_{T-1}$; the update
+with $\alpha_T = 1/(T+1)$, or $1/T$ with \code{--paper-stepsize}; and
+$\varepsilon(\pi_T)$ via two more best responses. Each iteration therefore
+computes \textbf{four} best responses and two realization passes. All of them
+are recursive Python traversals of the 1\,936-node tree.
+
+\subsection{Validation}\label{sec:validation}
+With $\alpha_T = 1/(T+1)$, the exploitability of every one of the 1\,000
+iterations matches OpenSpiel's \code{XFPSolver} on its own suit-distinguishing
+Leduc to within $1.3\times10^{-15}$:
+
+\begin{center}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+ & Uniform & $T=1$ & $T=10$ & $T=100$ & $T=1000$ \\
+\midrule
+Reference / OpenSpiel & 2.373611 & 2.603125 & 1.173769 & 0.250103 & 0.063477 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+%==============================================================================
+\section{Vectorised Implementation (\code{xfp\_fast.py})}
+%==============================================================================
+
+The fast version implements exactly the same algorithm and imports
+\code{build\_tree} and \code{information\_set\_key} from \code{leduc\_tree.py},
+so both always operate on the same game. The speed-up comes from computing
+each best response only once, and from flattening the tree so that every pass
+over it is vectorised by depth level.
+
+\subsection{Reusing best responses}
+The best responses to $\pi_T$ needed for $\varepsilon(\pi_T)$ are exactly the
+$\beta_{T+1}$ needed by the next update. Computing them once per iteration
+halves the work, from four best responses to two (Algorithm~\ref{alg:loop}).
+
+\begin{algorithm}[t]
+\caption{XFP main loop (fast version, no noise)}
+\label{alg:loop}
+\begin{steps}
+  \item $\pi \gets$ uniform; \ $R \gets \textsc{Reach}(\pi)$.
+  \item $(\beta^0, \cdot) \gets \textsc{BR}(0, \pi, R)$; \ $(\beta^1, \cdot) \gets \textsc{BR}(1, \pi, R)$.
+  \item \textbf{For} $T = 1, \dots, N$:
+  \begin{enumerate}
+    \item $\pi \gets \textsc{Update}(\pi, R, \beta^0 + \beta^1, \alpha_T)$ \hfill (eq.~\eqref{eq:update})
+    \item $R \gets \textsc{Reach}(\pi)$
+    \item $(\beta^0, v_0) \gets \textsc{BR}(0, \pi, R)$; \ $(\beta^1, v_1) \gets \textsc{BR}(1, \pi, R)$
+    \item record $\varepsilon(\pi) = \frac12 (v_0 + v_1)$; the same $\beta$'s feed iteration $T+1$.
+  \end{enumerate}
+\end{steps}
+\end{algorithm}
+
+\subsection{Flattening the tree}
+\code{FlatTree} numbers nodes \emph{breadth-first} and creates each edge
+together with its child. This gives two invariants that make every traversal
+vectorisable:
+\begin{enumerate}
+  \item \textbf{Edge $e$ leads to node $e+1$.} Every node except the root is the
+        child of exactly one edge, created in the same order as the node.
+  \item \textbf{Each depth level is a contiguous range} of node indices
+        $[n_{\mathrm{lo}}, n_{\mathrm{hi}})$, and the edges leaving it are a
+        contiguous range $[e_{\mathrm{lo}}, e_{\mathrm{hi}})$, whose children
+        are nodes $e_{\mathrm{lo}}+1, \dots, e_{\mathrm{hi}}$.
+\end{enumerate}
+The tree is stored as the arrays below. A policy becomes a $288 \times 3$ array
+with columns fold, check/call and bet/raise (0 where illegal).
+
+\begin{center}
+\begin{tabular}{@{}llp{0.52\textwidth}@{}}
+\toprule
+Array & Shape & Meaning \\
+\midrule
+\code{parent}          & $E$         & parent node of edge $e$ \\
+\code{edge\_flat}      & $E$         & index $3s + a$ of edge $e$'s action in the flattened policy \\
+\code{player\_edges[p]}& varies      & edges chosen by player $p$ \\
+\code{utility}         & $2 \times N$ & payoffs (0 at non-terminal nodes) \\
+\code{legal}           & $I \times 3$ & legal-action mask \\
+\code{infoset\_player} & $I$         & owner of each information set \\
+\code{infoset\_node}   & $I$         & one representative node of each information set \\
+\code{levels}          & 10          & per depth: node range, edge range, and each player's edges and information sets \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Reach pass}
+\code{reach\_probabilities(policy)} returns $R \in \mathbb{R}^{3 \times N}$,
+whose rows are chance's, player~0's and player~1's contributions to the reach
+probability of each node. First, one gather fills an edge-weight matrix
+$W \in \mathbb{R}^{3 \times E}$: chance probabilities in row~0, player $p$'s
+policy probabilities in row $p+1$, and 1 everywhere else. Then each level is a
+single array operation:
+\begin{lstlisting}
+for _, _, e_lo, e_hi, _ in self.levels:
+    children = slice(e_lo + 1, e_hi + 1)    # edge e leads to node e + 1
+    reach[:, children] = (reach[:, self.parent[e_lo:e_hi]]
+                          * weights[:, e_lo:e_hi])
+\end{lstlisting}
+(The code in \code{xfp\_fast.py} writes this as one line; it is split here for
+readability.)
+From $R$, both quantities the algorithm needs follow directly:
+\[
+  w_{-i}(h) = R_0(h)\,R_{2-i}(h),
+  \qquad
+  x(s) = R_{p(s)+1}(h_s),
+\]
+where $p(s)$ is the owner of $s$ and $h_s$ any node in $s$.
+
+\subsection{Best-response pass}
+\code{best\_response(player, policy, reach)} processes the levels in reverse
+depth order. Each edge has a weight $\omega_e$: its chance probability, the
+opponent's policy probability, or, once decided, the best-response indicator.
+Two aggregations are expressed with \code{np.bincount}:
+\begin{align*}
+  q(s,a) &= \sum_{e:\; \text{edge of } s \text{ with action } a} w_{-i}(\text{parent}(e))\; v(e+1)
+         &&\text{(bins } 3s+a\text{)},\\
+  v(n)   &\mathrel{+}= \sum_{e:\; \text{parent}(e) = n} \omega_e\, v(e+1)
+         &&\text{(bins } n - n_{\mathrm{lo}}\text{)}.
+\end{align*}
+The best action of each information set at the current level is the first
+action within $\tau$ of $\max_a q(s,a)$, found with an \code{argmax} over a
+boolean mask. Its indicator is written into $\omega$ before the level's values
+are summed. Terminal nodes enter with their payoffs and receive no
+contributions, so they need no special case. The depth-order argument of the
+reference version carries over unchanged.
+
+\subsection{Noisy best responses (Figure~2)}
+With \code{noise} $= \epsilon > 0$, each information set independently replaces
+its best action, with probability $\epsilon$, by a uniformly random legal
+action. That is \code{argmax} of uniform random scores over the legal mask. The
+chosen action's value is what is passed up the tree, matching the paper:
+``at each backward induction step, we pass back a uniform-random action's value
+with probability $\epsilon$ and the best action's value otherwise''. The noisy
+best responses are used only for the update. Exploitability is always measured
+with exact best responses, so noisy runs compute four best responses per
+iteration. Randomness comes from \code{np.random.default\_rng(seed)}.
+
+\subsection{Deterministic tie-breaking}\label{sec:ties}
+With $\alpha_T = 1/T$, the average policy after the first iteration is a pure
+strategy, and exact ties between actions occur: two actions can have identical
+values, so both are valid best responses. The two implementations sum the same
+terms in a different order, so their round-off differs by about $10^{-16}$,
+which was enough to break such a tie differently. From iteration~15 onwards the
+two versions then followed different, equally valid trajectories, differing by
+up to 0.077 in exploitability. Treating values within $\tau = 10^{-9}$ as tied
+in both versions makes the choice independent of summation order. Afterwards
+the versions agree to $4.4\times10^{-16}$ under both stepsize conventions, and
+the $1/(T+1)$ run, which never meets such a tie, still matches OpenSpiel
+exactly.
+
+\subsection{Performance}
+For 1\,000 iterations with per-iteration exploitability:
+\begin{center}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Implementation & Time & Speed-up vs reference \\
+\midrule
+OpenSpiel \code{XFPSolver} (Python) & $\approx 20$ min & --- \\
+Reference (\code{leduc\_tree.py}) & 9.1 s & $1\times$ \\
+Vectorised, best responses reused (intermediate) & 0.90 s & $10\times$ \\
+\code{xfp\_fast.py} (contiguous levels, single gather) & 0.55 s & $17\times$ \\
+\code{xfp\_fast.py}, noisy best responses & 1.05 s & --- \\
+\bottomrule
+\end{tabular}
+\end{center}
+In the intermediate version, profiling showed the time split evenly between the
+reach and best-response passes, both dominated by many small NumPy calls on
+fancy-indexed arrays. Contiguous level slices reduced each reach level to one
+call. The remaining $\approx 0.55$\,ms per iteration is mostly the fixed
+per-call overhead of about 10 levels $\times$ a few calls $\times$ 4 passes.
+Going substantially faster would require compiled code (e.g.\ Numba).
+
+\subsection{Equivalence}
+The \code{xfp\_fast.py} curve matches the reference to within
+$4.4\times10^{-16}$ at every iteration for both $\alpha_T = 1/T$ and
+$1/(T+1)$. Like the reference, the uniform policy's exploitability is
+2.373611.
+
+%==============================================================================
+\clearpage
+\section{Results}
+%==============================================================================
+
+All curves use 1\,000 iterations. The $1/T$ curves use the paper's
+$\alpha_T = 1/T$, and Figure~2 uses seed~0. Constant-stepsize curves oscillate,
+so the tables also report the mean over iterations 901--1000.
+
+\subsection{Figure 1: constant stepsizes}
+
+\begin{figure}[H]
+\centering
+\IfFileExists{../figures/xfp_figure1.png}{%
+  \includegraphics[width=0.72\textwidth]{../figures/xfp_figure1.png}}{%
+  \fbox{\parbox{0.6\textwidth}{\centering Run \code{python xfp\_fast.py}
+  to generate \code{runs/xfp\_figure1/xfp\_figure1.png} and copy it to \code{figures/}.}}}
+\caption{Exploitability of XFP in Leduc Hold'em with stepsize $1/T$ and
+constant stepsizes (reproduction of Figure~1 of Heinrich \& Silver, 2016).}
+\end{figure}
+
+\begin{center}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Stepsize & $T=1$ & $T=10$ & $T=100$ & $T=1000$ & mean 901--1000 \\
+\midrule
+$1/T$  & 3.417 & 1.677 & 0.273 & 0.059 & 0.061 \\
+1      & 3.417 & 6.083 & 5.533 & 5.500 & 5.194 \\
+0.5    & 2.603 & 2.149 & 2.297 & 2.457 & 2.403 \\
+0.1    & 2.296 & 1.245 & 0.576 & 0.481 & 0.724 \\
+0.05   & 2.325 & 1.629 & 0.405 & 0.411 & 0.396 \\
+0.01   & 2.356 & 2.165 & 0.916 & 0.138 & 0.134 \\
+\bottomrule
+\end{tabular}
+\end{center}
+As in the paper, larger constant stepsizes fall faster at first and then level
+off at higher exploitability. $\alpha = 1$ (iterated best response) never
+converges, and only $1/T$ keeps improving.
+
+\subsection{Figure 2: noisy best responses}
+
+\begin{figure}[H]
+\centering
+\IfFileExists{../figures/xfp_figure2.png}{%
+  \includegraphics[width=0.72\textwidth]{../figures/xfp_figure2.png}}{%
+  \fbox{\parbox{0.6\textwidth}{\centering Run \code{python xfp\_fast.py}
+  to generate \code{runs/xfp\_figure2/xfp\_figure2.png} and copy it to \code{figures/}.}}}
+\caption{Exploitability of XFP ($\alpha_T = 1/T$) with uniform-random noise in
+the best-response computation (reproduction of Figure~2 of Heinrich \& Silver,
+2016).}
+\end{figure}
+
+\begin{center}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Noise $\epsilon$ & $T=1$ & $T=10$ & $T=100$ & $T=1000$ & mean 901--1000 \\
+\midrule
+none & 3.417 & 1.677 & 0.273 & 0.059 & 0.061 \\
+0.1  & 3.133 & 1.620 & 0.293 & 0.077 & 0.079 \\
+0.2  & 3.800 & 2.032 & 0.445 & 0.158 & 0.164 \\
+0.3  & 3.850 & 1.915 & 0.559 & 0.286 & 0.289 \\
+0.4  & 3.933 & 1.818 & 0.701 & 0.475 & 0.477 \\
+0.5  & 4.300 & 2.177 & 1.007 & 0.725 & 0.727 \\
+\bottomrule
+\end{tabular}
+\end{center}
+The final exploitability increases monotonically with the noise level, but
+every curve keeps improving and none diverges. This is the paper's conclusion that fictitious
+play degrades gracefully with approximate best responses, which justifies
+replacing them with reinforcement learning in NFSP.
+
+%==============================================================================
+\section{Usage}
+%==============================================================================
+
+From the repository root, with the packages in \code{requirements.txt} installed:
+\begin{lstlisting}[language=bash]
+# Reference XFP: one curve, saved to runs/xfp_scratch/
+python leduc_tree.py [--iterations 1000] [--paper-stepsize]
+
+# Fast XFP: Figures 1 and 2, saved to runs/xfp_figure1/ and runs/xfp_figure2/
+python xfp_fast.py [--figures 1 2] [--iterations 1000] [--seed 0]
+\end{lstlisting}
+Each run writes a CSV with one row per iteration and one column per curve, plus
+a log-log PNG.
+
+\subsection*{Programmatic use (fast version)}
+\begin{lstlisting}
+from leduc_tree import build_tree
+from xfp_fast import FlatTree, run_xfp, exploitability, uniform_policy
+
+tree = FlatTree(build_tree())                      # build once, reuse
+print(exploitability(tree, uniform_policy(tree)))  # 2.3736...
+curve = run_xfp(tree, 1000, stepsize="1/T")        # or 0.1; noise=0.2, seed=1
+\end{lstlisting}
+
+%==============================================================================
+\section{Notes and Limitations}
+%==============================================================================
+\begin{itemize}
+  \item \textbf{Ranks instead of cards.} The tree merges the two suits of each
+        rank (288 instead of 936 information sets). This is exact for Leduc,
+        and the results match OpenSpiel's suit-distinguishing game to
+        $10^{-15}$.
+  \item \textbf{Single seed.} Figure~2 uses one random seed, as the paper
+        does. Other seeds change the fine structure of the noisy curves, but
+        not their order or approximate levels. Over seeds 0, 1 and 2, the mean
+        exploitability over iterations 901--1000 is 0.079--0.088
+        ($\epsilon=0.1$), 0.155--0.170 (0.2), 0.282--0.303 (0.3),
+        0.470--0.495 (0.4) and 0.715--0.732 (0.5).
+  \item \textbf{Stepsize convention.} \code{leduc\_tree.py} defaults to
+        OpenSpiel's $1/(T+1)$ for direct comparison. \code{xfp\_fast.py} uses
+        the paper's $1/T$. The two differ visibly only in the first iterations
+        ($\varepsilon(\pi_1) = 2.603$ vs $3.417$), and end at 0.0635 vs 0.0589.
+  \item \textbf{Scope.} Both implementations enumerate the whole tree on every
+        iteration. That is practical for Leduc but not for Limit Texas Hold'em,
+        which is why NFSP replaces exact best responses and averaging with
+        learned approximations.
+\end{itemize}
+
+\section*{Reference}
+J.~Heinrich and D.~Silver. \emph{Deep Reinforcement Learning from Self-Play in
+Imperfect-Information Games}. arXiv:1603.01121, 2016.
+
+\end{document}
