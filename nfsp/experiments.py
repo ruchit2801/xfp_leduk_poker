@@ -15,9 +15,9 @@ torch.set_num_threads(1)
 from nfsp.train import train
 
 FIGURE_NUMBERS = [3, 4, 5]
-NUM_HANDS = 3000000
-SEED = 0
-EVAL_EVERY = 1000
+NUM_HANDS = 100000000      # ~1.9M iterations (~52 hands per iteration)
+SEED = 42
+EVAL_EVERY = 10000
 OUTPUT_DIR = "runs/leduc"
 PROCESSES = max(1, (os.cpu_count() or 2) - 1)
 PLOT_ONLY = False
@@ -25,7 +25,7 @@ PLOT_ONLY = False
 BASE = NFSPConfig()
 RUNS = {
     "nfsp_h128": replace(BASE, hidden_sizes=(128,)),
-    "nfsp_h64": BASE,
+    "nfsp_h64": replace(BASE, hidden_sizes=(64,)),
     "nfsp_h32": replace(BASE, hidden_sizes=(32,)),
     "nfsp_h16": replace(BASE, hidden_sizes=(16,)),
     "nfsp_h8": replace(BASE, hidden_sizes=(8,)),
@@ -40,11 +40,11 @@ FIGURES = {
         ("32 hidden neurons", "nfsp_h32", "average_exploitability"),
         ("16 hidden neurons", "nfsp_h16", "average_exploitability"),
         ("8 hidden neurons", "nfsp_h8", "average_exploitability")],
-    4: [("NFSP", "nfsp_h64", "average_exploitability"),
+    4: [("NFSP", "nfsp_h128", "average_exploitability"),
         ("NFSP with sliding window SL memory", "nfsp_sl_sliding_window", "average_exploitability"),
         ("NFSP with exponentially-averaging SL reservoir", "nfsp_sl_exponential", "average_exploitability"),
         ("NFSP with anticipatory parameter of 0.5", "nfsp_eta_0.5", "average_exploitability")],
-    5: [("NFSP", "nfsp_h64", "average_exploitability"),
+    5: [("NFSP", "nfsp_h128", "average_exploitability"),
         ("DQN, average strategy", "dqn", "average_exploitability"),
         ("DQN, greedy strategy", "dqn", "greedy_q_exploitability")],
 }
@@ -64,7 +64,7 @@ def run_experiment(job):
 def read_curve(path, column):
     with open(path) as f:
         rows = list(csv.DictReader(line for line in f if not line.startswith("#")))
-    return [int(r["hand"]) for r in rows], [float(r[column]) for r in rows]
+    return [int(r["iteration"]) for r in rows], [float(r[column]) for r in rows]
 
 
 def plot_figure(figure, output_dir, seed):
@@ -81,7 +81,7 @@ def plot_figure(figure, output_dir, seed):
     ax.set_xlim(1000, last)
     ax.set_ylim(0.01, 10)
     ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g}"))
-    ax.set_xlabel("Iterations (hands)")
+    ax.set_xlabel("Iterations")
     ax.set_ylabel("Exploitability")
     ax.grid(True, which="major", color="lightgray", linewidth=0.8)
     ax.legend(frameon=False, fontsize=9, loc="upper right")
