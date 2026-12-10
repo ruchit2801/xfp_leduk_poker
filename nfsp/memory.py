@@ -3,16 +3,20 @@ import torch
 
 
 class RLMemory:
-    """M_RL: circular buffer of transitions (s, a, r, s', legal actions at s', done)."""
+    """
+        M_RL: circular buffer of transitions (s, legal actions at s, a, r, s', legal actions at s', infoset id of s').
+        The terminal state has its own infoset id (NFSPAgent.terminal), so it also marks the end of a hand.
+    """
 
     def __init__(self, capacity, input_size, num_actions, rng):
         self.capacity = capacity
         self.states = np.zeros((capacity, input_size), dtype=np.bool_)    # encodings are binary
+        self.masks = np.zeros((capacity, num_actions), dtype=np.bool_)
         self.actions = np.zeros(capacity, dtype=np.int64)
         self.rewards = np.zeros(capacity, dtype=np.float32)
         self.next_states = np.zeros((capacity, input_size), dtype=np.bool_)
         self.next_masks = np.zeros((capacity, num_actions), dtype=np.bool_)
-        self.dones = np.zeros(capacity, dtype=np.bool_)
+        self.next_ids = np.zeros(capacity, dtype=np.int64)
         self.index = 0
         self.size = 0
         self.rng = rng
@@ -20,18 +24,19 @@ class RLMemory:
     def __len__(self):
         return self.size
 
-    def add(self, state, action, reward, next_state, next_mask, done):
+    def add(self, state, mask, action, reward, next_state, next_mask, next_id):
         i = self.index
-        self.states[i], self.actions[i], self.rewards[i] = state, action, reward
-        self.next_states[i], self.next_masks[i], self.dones[i] = next_state, next_mask, done
+        self.states[i], self.masks[i], self.actions[i], self.rewards[i] = state, mask, action, reward
+        self.next_states[i], self.next_masks[i], self.next_ids[i] = next_state, next_mask, next_id
         self.index = (i + 1) % self.capacity
         self.size = min(self.size + 1, self.capacity)
 
     def sample(self, batch_size):
         idx = self.rng.choice(self.size, size=batch_size, replace=False)
-        return (torch.from_numpy(self.states[idx].astype(np.float32)), torch.from_numpy(self.actions[idx]),
-                torch.from_numpy(self.rewards[idx]), torch.from_numpy(self.next_states[idx].astype(np.float32)),
-                torch.from_numpy(self.next_masks[idx]), torch.from_numpy(self.dones[idx]))
+        return (torch.from_numpy(self.states[idx].astype(np.float32)), torch.from_numpy(self.masks[idx]),
+                torch.from_numpy(self.actions[idx]), torch.from_numpy(self.rewards[idx]),
+                torch.from_numpy(self.next_states[idx].astype(np.float32)),
+                torch.from_numpy(self.next_masks[idx]), torch.from_numpy(self.next_ids[idx]))
 
 
 class SLMemory:
